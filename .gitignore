@@ -1,0 +1,15 @@
+# Built files
+build/
+*.exe
+__pycache__/
+
+# The film folder holds many GB of renders, scenes and downloads.
+# Only its scripts and two finished videos are kept here.
+film/*
+!film/scripts/
+!film/look/
+film/look/*
+!film/look/*.py
+!film/look/*.sh
+!film/take-preview-2.mp4
+!film/mirror-dimension-2-phone.mp4

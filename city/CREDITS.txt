@@ -1,0 +1,5 @@
+midtown.bin is made from "NYC 3D Model by Community District" (Manhattan 5, buildings as of 2014),
+published by the New York City Department of City Planning:
+https://www.nyc.gov/content/planning/pages/resources/datasets/nyc-3d-model
+Trimmed to walls, roofs, sidewalks and parks. The building shapes, heights and streets are the city's.
+Materials, lights, vehicles, people and everything else were added for this project.

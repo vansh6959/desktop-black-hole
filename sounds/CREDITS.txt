@@ -1,0 +1,13 @@
+Real recordings used by Desktop Black Hole
+
+nasa-perseus.mp3       Sound waves in the hot gas around the black hole of the Perseus galaxy cluster, raised 57-58 octaves.
+nasa-m87.mp3           Telescope data of the M87 black hole and its jet, turned into notes.
+                       Credit: NASA/CXC/SAO/K.Arcand, SYSTEM Sounds (M. Russo, A. Santaguida)
+                       https://chandra.si.edu/photo/2022/sonify5/animations.html
+
+ligo-gw150914-h1.wav   GW150914, the first gravitational wave ever detected: two black holes merging. Hanford detector, shifted +400 Hz.
+ligo-gw150914-l1.wav   The same event at the Livingston detector.
+                       Credit: LIGO Scientific Collaboration, Gravitational Wave Open Science Center, CC BY 4.0
+                       https://gwosc.org/audio
+
+The files are unchanged. The app filters, loops and mixes them live. Everything else you hear is synthesized.

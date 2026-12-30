@@ -1,0 +1,197 @@
+// Midtown Manhattan, from New York City's own open 3D model (city/midtown.bin, see city/CREDITS.txt). All in feet.
+// Here: +y runs down Fifth Avenue toward the Empire State Building, +x is to the right, +z is up. The walls and roofs are real;
+// ledges, tanks, lamps, cars, people and screens are added here, and what everything is made of is in city.hlsl.
+#pragma once
+
+struct V3 { double x, y, z; };
+static double Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 Mul(V3 a, double k) { return { a.x * k, a.y * k, a.z * k }; }
+static V3 Add(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+
+struct CityV { float x, y, z, u, w, z0, z1; signed char n[4]; UINT info; };           // info: building, kind << 16, slab << 20, part << 28
+struct CityB { float x, y, h, type, hx, hy, rnd, cut; };
+enum CityKind { CK_WALL, CK_ROOF, CK_CAP, CK_GROUND, CK_MOVER, CK_LAMP, CK_SCREEN, CK_PROP, CK_CORNICE };
+struct CityMesh { std::vector<CityV> v; std::vector<UINT> i; std::vector<CityB> b; std::vector<BYTE> ground; int gw = 0, gh = 0, screens = 0; std::atomic<bool> done{ false }; };
+constexpr float kSlab = 78, kSlabFrom = 34;                       // how tall the pieces are that slide
+
+static float CityHash(float n) { const float s = std::sin(n * 12.9898f) * 43758.547f; return s - std::floor(s); }
+static void LoadCity(std::shared_ptr<CityMesh> to)
+{
+    CityMesh& m = *to; HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(105), MAKEINTRESOURCEW(10)); if (!r) { m.done = true; return; }
+    const BYTE* p = static_cast<const BYTE*>(LockResource(LoadResource(nullptr, r))); int head[8]; memcpy(head, p, 32); p += 32; if (head[0] != 0x4359594E) { m.done = true; return; }
+    const int nb = head[1], nw = head[2], nv = head[3], ni = head[4]; m.gw = head[5]; m.gh = head[6];
+    unsigned seed = 5; auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.f; };
+    auto X = [](short y) { return y * 0.2f + 48; }; auto Y = [](short x) { return 1700 - x * 0.2f; };
+    struct FileB { short cx, cy, hx, hy; WORD h, pad; }; struct FileW { short x0, y0, x1, y1; WORD z0, z1, b, pad; }; struct FileP { short x, y; WORD z, b; };
+    const FileB* fb = reinterpret_cast<const FileB*>(p); p += sizeof(FileB) * nb; const FileW* fw = reinterpret_cast<const FileW*>(p); p += sizeof(FileW) * nw; const FileP* fp = reinterpret_cast<const FileP*>(p); p += sizeof(FileP) * nv;
+    const UINT* fi = reinterpret_cast<const UINT*>(p); p += 4ull * ni; const WORD* runs = reinterpret_cast<const WORD*>(p);
+    for (int k = 0; k < nb; k++) {
+        CityB b{}; b.x = X(fb[k].cy); b.y = Y(fb[k].cx); b.h = fb[k].h * 0.05f; b.hx = fb[k].hy * 0.2f; b.hy = fb[k].hx * 0.2f; b.rnd = rnd(); const float q = rnd();
+        b.type = b.h > 1400 ? 4.f : b.h > 500 ? (q < 0.35f ? 2.f : q < 0.68f ? 3.f : 0.f) : b.h > 200 ? (q < 0.18f ? 2.f : q < 0.42f ? 3.f : q < 0.78f ? 0.f : 1.f) : (q < 0.42f ? 1.f : q < 0.88f ? 0.f : 3.f);
+        b.cut = std::abs(b.x) < 430 && b.y > 120 && b.y < 3300 && b.h > 150 ? 1.f : 0.f; m.b.push_back(b);
+    }
+    m.v.reserve(900000); m.i.reserve(1500000);
+    auto info = [](int b, int kind, int slab = 0, int part = 0) { return UINT(b) | UINT(kind) << 16 | UINT(slab) << 20 | UINT(part) << 28; };
+    auto quad = [&](const V3 (&c)[4], V3 n, const float (&uw)[4][4], UINT what) {
+        const UINT o = UINT(m.v.size()); for (int k = 0; k < 4; k++) m.v.push_back({ float(c[k].x), float(c[k].y), float(c[k].z), uw[k][0], uw[k][1], uw[k][2], uw[k][3], { (signed char)(n.x * 127), (signed char)(n.y * 127), (signed char)(n.z * 127), 0 }, what });
+        for (UINT k : { 0u, 1u, 2u, 0u, 2u, 3u }) m.i.push_back(o + k); };
+    auto flat = [&](const V3 (&c)[4], V3 n, float a, float b, float d, float e, UINT what) { const float uw[4][4] = { { a, b, d, e }, { a, b, d, e }, { a, b, d, e }, { a, b, d, e } }; quad(c, n, uw, what); };
+    auto box = [&](V3 lo, V3 hi, float a, float b, float d, float e, UINT what, float taper = 0) {
+        const V3 c[8] = { { lo.x, lo.y, lo.z }, { hi.x, lo.y, lo.z }, { hi.x, hi.y, lo.z }, { lo.x, hi.y, lo.z }, { lo.x + taper * 0.35, lo.y + taper, hi.z }, { hi.x - taper * 0.35, lo.y + taper, hi.z }, { hi.x - taper * 0.35, hi.y - taper, hi.z }, { lo.x + taper * 0.35, hi.y - taper, hi.z } };
+        const int f[5][4] = { { 0, 1, 5, 4 }, { 1, 2, 6, 5 }, { 2, 3, 7, 6 }, { 3, 0, 4, 7 }, { 4, 5, 6, 7 } }; const V3 n[5] = { { 0, -1, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { -1, 0, 0 }, { 0, 0, 1 } };
+        for (int k = 0; k < 5; k++) { const V3 q[4] = { c[f[k][0]], c[f[k][1]], c[f[k][2]], c[f[k][3]] }; flat(q, n[k], a, b, d, e, what); } };
+
+    // ---- walls, cut into slabs where the towers will come apart, with a ledge on top of the old ones
+    std::vector<V3> hung;
+    for (int k = 0; k < nw; k++) {
+        const FileW& f = fw[k]; const CityB& b = m.b[f.b]; const float x0 = X(f.y0), y0 = Y(f.x0), x1 = X(f.y1), y1 = Y(f.x1); const int cuts = 1 + int(std::abs(y1 - y0) / 90); float L = std::hypot(x1 - x0, y1 - y0); if (L < 0.4f) continue;
+        const V3 n{ (y1 - y0) / L, -(x1 - x0) / L, 0 }; const float z0 = f.z0 * 0.05f; float z1 = f.z1 * 0.05f; const bool near1 = std::abs(x0) < 900 && y0 > -900 && y0 < 4200; const float real = z1; if (near1 && z1 - z0 > 14 && b.type != 2) z1 += 3.2f;
+        float a = z0; int s = b.cut > 0 && z0 > kSlabFrom ? 1 + int((z0 - kSlabFrom) / kSlab) : 0;
+        while (a < z1 - 0.01f) {
+            float e = b.cut > 0 ? std::min(z1, kSlabFrom + s * kSlab) : z1; if (z1 - e < 4) e = z1;
+            for (int g = 0; g < cuts; g++) {
+                const float p = float(g) / cuts, q = float(g + 1) / cuts, xa = x0 + (x1 - x0) * p, ya = y0 + (y1 - y0) * p, xb = x0 + (x1 - x0) * q, yb = y0 + (y1 - y0) * q;
+                const V3 c[4] = { { xa, ya, a }, { xb, yb, a }, { xb, yb, e }, { xa, ya, e } }; const float uw[4][4] = { { L * p, L, z0, z1 }, { L * q, L, z0, z1 }, { L * q, L, z0, z1 }, { L * p, L, z0, z1 } }; quad(c, n, uw, info(f.b, CK_WALL, s));
+            }
+            a = e; s++;
+        }
+        if (near1 && z1 - z0 > 22 && L > 9 && (b.type < 1.5f || b.type > 3.5f)) {
+            const float t = std::min(3.0f, 1.0f + L * 0.02f), hi = z1 + 0.4f, lo = z1 - 3.4f - 1.5f * b.rnd; const int sl = b.cut > 0 && z1 > kSlabFrom ? 1 + int((real - kSlabFrom - 0.01f) / kSlab) : 0; const V3 dx{ (x1 - x0) / L * t * 0.98, (y1 - y0) / L * t * 0.98, 0 };
+            const V3 A{ x0 - dx.x, y0 - dx.y, 0 }, B{ x1 + dx.x, y1 + dx.y, 0 }; auto at = [&](V3 q, double out, double z) { return V3{ q.x + n.x * out, q.y + n.y * out, z }; }; const UINT w = info(f.b, CK_CORNICE, sl);
+            const float uw[4][4] = { { 0, L, z0, z1 }, { L, L, z0, z1 }, { L, L, z0, z1 }, { 0, L, z0, z1 } }; const V3 front[4] = { at(A, t, hi - 1.7), at(B, t, hi - 1.7), at(B, t, hi), at(A, t, hi) }, under[4] = { at(A, 0.1, lo), at(B, 0.1, lo), at(B, t, hi - 1.7), at(A, t, hi - 1.7) }, topq[4] = { at(A, t, hi), at(B, t, hi), at(B, 0, hi), at(A, 0, hi) };
+            quad(front, n, uw, w); quad(under, { n.x * 0.6, n.y * 0.6, -0.8 }, uw, w); quad(topq, { 0, 0, 1 }, uw, w);
+        }
+        const float cy = (y0 + y1) * 0.5f;
+        if (near1 && b.type > 0.5f && b.type < 1.5f && L > 24 && L < 130 && z0 < 6 && real > 44 && std::abs(x0) < 700 && rnd() < 0.7f) {
+            const float mx = (x0 + x1) / 2, tx = (x1 - x0) / L, ty = (y1 - y0) / L, wd = std::min(L * 0.38f, 17.f), fl = 10.6f + 1.8f * CityHash(b.rnd * 91.7f + f.b * 0.37f + 7.7f), out = 3.6f; auto at = [&](float u, float o, float z) { return V3{ mx + tx * u * wd + n.x * o, cy + ty * u * wd + n.y * o, z }; };
+            for (float z = 18 + fl; z < std::min(real - 8, 150.f); z += fl) {
+                const int sl = b.cut > 0 && z > kSlabFrom ? 1 + int((z - kSlabFrom) / kSlab) : 0; const UINT iron = info(f.b, CK_PROP, sl, 1), slats = info(f.b, CK_PROP, sl, 4); auto bar = [&](V3 p, V3 q, float t) { const V3 u1[4] = { p, q, { q.x, q.y, q.z + t }, { p.x, p.y, p.z + t } }, u2[4] = { p, q, { q.x + n.x * t, q.y + n.y * t, q.z }, { p.x + n.x * t, p.y + n.y * t, p.z } }; flat(u1, n, 0, 0, 0, 0, iron); flat(u2, { 0, 0, 1 }, 0, 0, 0, 0, iron); };
+                const V3 deck[4] = { at(-0.5f, 0, z), at(0.5f, 0, z), at(0.5f, out, z), at(-0.5f, out, z) }; const float uv[4][4] = { { 0, 0, 0, 0 }, { wd, 0, 0, 0 }, { wd, out, 0, 0 }, { 0, out, 0, 0 } }; quad(deck, { 0, 0, 1 }, uv, slats);
+                for (float h : { 0.f, 1.6f, 3.2f }) { bar(at(-0.5f, out, z + h), at(0.5f, out, z + h), 0.16f); bar(at(-0.5f, 0, z + h), at(-0.5f, out, z + h), 0.16f); bar(at(0.5f, 0, z + h), at(0.5f, out, z + h), 0.16f); }
+                for (int p = 0; p <= 8; p++) { const V3 a = at(p / 8.f - 0.5f, out, z), e = at(p / 8.f - 0.5f, out, z + 3.2f); const float t = 0.05f; const V3 q[4] = { { a.x - tx * t, a.y - ty * t, a.z }, { a.x + tx * t, a.y + ty * t, a.z }, { e.x + tx * t, e.y + ty * t, e.z }, { e.x - tx * t, e.y - ty * t, e.z } }; flat(q, n, 0, 0, 0, 0, iron); }
+                if (z + fl < std::min(real - 8, 150.f)) { const float d = int(z / fl) & 1 ? 1.f : -1.f; for (float o : { 1.1f, 2.7f }) bar(at(-0.36f * d, o, z), at(0.30f * d, o, z + fl), 0.45f); for (int p = 1; p < 11; p++) { const float q = p / 11.f; bar(at((-0.36f + 0.66f * q) * d, 1.1f, z + fl * q), at((-0.36f + 0.66f * q) * d, 2.7f, z + fl * q), 0.10f); } }
+            }
+        }                                                    // your windows, on the avenue
+        if (m.screens < 14 && std::abs(n.x) > 0.95 && std::abs(x0) < 72 && L > 44 && real - z0 > 80 && z0 < 60 && cy > 130 && cy < 2300 && b.cut > 0) {
+            bool free = true; for (const V3& q : hung) free &= !(std::abs(q.y - cy) < 120 && q.x * x0 > 0);
+            if (free) {
+                hung.push_back({ x0, cy, 0 });
+                const float wd = std::min(L - 6, 74.f), hg = wd * 0.5625f, zb = std::max(z0 + 26, 40 + 34 * rnd()), out = 1.6f, mx = (x0 + x1) * 0.5f, tx = (x1 - x0) / L, ty = (y1 - y0) / L; const float zc = zb + hg < kSlabFrom + kSlab - 2 ? zb : kSlabFrom + kSlab - hg - 3;
+                auto at = [&](float u, float v, float o) { return V3{ mx + tx * (u - 0.5f) * wd + n.x * o, cy + ty * (u - 0.5f) * wd + n.y * o, zc + v * hg }; }; const UINT w = info(f.b, CK_SCREEN, 1, m.screens % 8);
+                const V3 face[4] = { at(0, 0, out), at(1, 0, out), at(1, 1, out), at(0, 1, out) }; const float uv[4][4] = { { 0, wd, 0, 1 }, { 1, wd, 0, 1 }, { 1, wd, 1, 1 }, { 0, wd, 1, 1 } }; quad(face, n, uv, w);
+                const float g = 0.012f; const V3 e1[4] = { at(-g, -g, 0), at(1 + g, -g, 0), at(1 + g, -g, out), at(-g, -g, out) }, e2[4] = { at(-g, 1 + g, 0), at(1 + g, 1 + g, 0), at(1 + g, 1 + g, out), at(-g, 1 + g, out) }, e3[4] = { at(-g, -g, 0), at(-g, -g, out), at(-g, 1 + g, out), at(-g, 1 + g, 0) }, e4[4] = { at(1 + g, -g, 0), at(1 + g, -g, out), at(1 + g, 1 + g, out), at(1 + g, 1 + g, 0) }, bk[4] = { at(-g, -g, out - 0.3f), at(1 + g, -g, out - 0.3f), at(1 + g, 1 + g, out - 0.3f), at(-g, 1 + g, out - 0.3f) };
+                const UINT fr = info(f.b, CK_PROP, 1, 1); flat(e1, { 0, 0, -1 }, 0, 0, 0, 0, fr); flat(e2, { 0, 0, 1 }, 0, 0, 0, 0, fr); flat(e3, { -tx, -ty, 0 }, 0, 0, 0, 0, fr); flat(e4, { tx, ty, 0 }, 0, 0, 0, 0, fr); flat(bk, n, 0, 0, 0, 0, fr); m.screens++;
+            }
+        }
+    }
+    // ---- roofs, and the floors and ceilings you see when a tower slides apart
+    for (int k = 0; k + 2 < ni; k += 3) {
+        const FileP* q[3] = { &fp[fi[k]], &fp[fi[k + 1]], &fp[fi[k + 2]] }; const CityB& b = m.b[q[0]->b]; float x[3], y[3], z[3]; for (int c = 0; c < 3; c++) { x[c] = X(q[c]->y); y[c] = Y(q[c]->x); z[c] = q[c]->z * 0.05f; }
+        V3 n{ (y[1] - y[0]) * (z[2] - z[0]) - (z[1] - z[0]) * (y[2] - y[0]), (z[1] - z[0]) * (x[2] - x[0]) - (x[1] - x[0]) * (z[2] - z[0]), (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]) }; const double area = std::sqrt(Dot(n, n)); if (area < 0.02) continue; n = Mul(n, (n.z < 0 ? -1 : 1) / area);
+        const float hi = std::max({ z[0], z[1], z[2] }), lo = std::min({ z[0], z[1], z[2] }); auto tri = [&](float zz, bool level, V3 nn, UINT w) { for (int c = 0; c < 3; c++) { m.i.push_back(UINT(m.v.size())); m.v.push_back({ x[c], y[c], level ? zz : z[c], x[c], y[c], 0, hi, { (signed char)(nn.x * 127), (signed char)(nn.y * 127), (signed char)(nn.z * 127), 0 }, w }); } };
+        tri(0, false, n, info(q[0]->b, CK_ROOF, b.cut > 0 && hi > kSlabFrom ? 1 + int((hi - kSlabFrom - 0.01f) / kSlab) : 0));
+        if (b.cut > 0) for (int s = 1; kSlabFrom + (s - 1) * kSlab < lo - 4; s++) { const float at = kSlabFrom + (s - 1) * kSlab; tri(at, true, { 0, 0, -1 }, info(q[0]->b, CK_CAP, s)); tri(at - 0.05f, true, { 0, 0, 1 }, info(q[0]->b, CK_CAP, s - 1)); }
+        // what stands on roofs
+        const float cx = (x[0] + x[1] + x[2]) / 3, cy = (y[0] + y[1] + y[2]) / 3; if (n.z > 0.99 && area > 700 && std::abs(cx) < 1000 && cy > -500 && cy < 4200 && hi > 40 && hi < 900) {
+            const int sl = b.cut > 0 && hi > kSlabFrom ? 1 + int((hi - kSlabFrom - 0.01f) / kSlab) : 0; const float s = std::min(9.f, 0.10f * std::sqrt(float(area))); const UINT w = info(q[0]->b, CK_PROP, sl);
+            if (b.type < 1.5f && hi < 420 && rnd() < 0.45f) {                                               // a wooden water tank on legs
+                const float R = 4.6f + rnd() * 1.6f, base = hi + 9, top = base + 11; const int N = 14; const UINT t = info(q[0]->b, CK_PROP, sl, 2);
+                for (int c = 0; c < 4; c++) { const float lx = cx + (c & 1 ? 3.2f : -3.2f), ly = cy + (c & 2 ? 3.2f : -3.2f); box({ lx - 0.3f, ly - 0.3f, hi }, { lx + 0.3f, ly + 0.3f, base }, 0, 0, 0, 0, info(q[0]->b, CK_PROP, sl, 1)); }
+                for (int c = 0; c < N; c++) { const double a0 = 6.2831853 * c / N, a1 = 6.2831853 * (c + 1) / N, am = (a0 + a1) / 2; const V3 p0{ cx + R * std::cos(a0), cy + R * std::sin(a0), base }, p1{ cx + R * std::cos(a1), cy + R * std::sin(a1), base }; const V3 sd[4] = { p0, p1, { p1.x, p1.y, top }, { p0.x, p0.y, top } }, rf[4] = { { cx + 1.08 * (p0.x - cx), cy + 1.08 * (p0.y - cy), top }, { cx + 1.08 * (p1.x - cx), cy + 1.08 * (p1.y - cy), top }, { cx, cy, top + 5 }, { cx, cy, top + 5 } }; flat(sd, { std::cos(am), std::sin(am), 0 }, float(c), 0, 0, 0, t); flat(rf, { std::cos(am) * 0.7, std::sin(am) * 0.7, 0.7 }, float(c), 1, 0, 0, info(q[0]->b, CK_PROP, sl, 3)); }
+            }
+            else if (hi > 330 && rnd() < 0.5f) { const float hm = 28 + 40 * rnd(); box({ cx - 0.7f, cy - 0.7f, hi }, { cx + 0.7f, cy + 0.7f, hi + hm }, 0, 0, 0, 0, info(q[0]->b, CK_PROP, sl, 1), 0.5f); box({ cx - 0.8f, cy - 0.8f, hi + hm }, { cx + 0.8f, cy + 0.8f, hi + hm + 1.6f }, 0, 0, 0, 0, info(q[0]->b, CK_PROP, sl, 5)); }
+            else if (rnd() < 0.8f) { const int c = 1 + int(rnd() * 3); for (int g = 0; g < c; g++) { const float ox = cx + (g - (c - 1) * 0.5f) * s * 1.35f, hz = 4 + rnd() * 7, wx = s * (0.35f + 0.25f * rnd()), wy = s * (0.4f + 0.4f * rnd()); box({ ox - wx, cy - wy, hi }, { ox + wx, cy + wy, hi + hz }, ox, 0, 0, 0, w); } }
+        }
+    }
+    // ---- the ground, fine enough to bend
+    for (int gy = 0; gy < 150; gy++) for (int gx = 0; gx < 6; gx++) { const float a = -2000.f + gx * 800, y = -1200.f + gy * 62; const V3 c[4] = { { a, y, 0 }, { a + 800, y, 0 }, { a + 800, y + 62, 0 }, { a, y + 62, 0 } }; flat(c, { 0, 0, 1 }, 0, 0, 0, 0, info(0, CK_GROUND)); }
+    // ---- lamps
+    static const float cross[] = { -663, -405, -143, 117, 377, 658, 936, 1194, 1451, 1709, 1967, 2224, 2483, 2759, 3036, 3293, 3552, 3808 };
+    for (float y = -340; y < 3600; y += 104) for (int s = -1; s <= 1; s += 2) {
+        float yy = y + (s > 0 ? 52.f : 0.f); bool at = false; for (float c : cross) at |= std::abs(yy - c) < 24; if (at) continue; const float x = s * 29.5f, in = -s * 8.f; const UINT w = info(0, CK_LAMP);
+        box({ x - 0.55f, yy - 0.55f, 0 }, { x + 0.55f, yy + 0.55f, 3 }, 0, 0, 0, 0, w, 0.15f); box({ x - 0.24f, yy - 0.24f, 3 }, { x + 0.24f, yy + 0.24f, 27 }, 0, 0, 0, 0, w); box({ std::min(x, x + in), yy - 0.16f, 26.4f }, { std::max(x, x + in), yy + 0.16f, 26.8f }, 0, 0, 0, 0, w);
+        const float hx = x + in; box({ hx - 1.3f, yy - 0.6f, 25.9f }, { hx + 1.3f, yy + 0.6f, 26.5f }, 0, 0, 0, 0, w); const V3 l[4] = { { hx - 1.1, yy - 0.5, 25.85 }, { hx + 1.1, yy - 0.5, 25.85 }, { hx + 1.1, yy + 0.5, 25.85 }, { hx - 1.1, yy + 0.5, 25.85 } }; flat(l, { 0, 0, -1 }, 0, 0, 0, 0, info(0, CK_LAMP, 0, 1));
+    }
+    for (float c : cross) for (int s = -1; s <= 1; s += 2) {
+        const float x = s * 28.6f, y = c + 18.5f, in = -s * 15.f; const UINT w = info(0, CK_LAMP); box({ x - 0.4f, y - 0.4f, 0 }, { x + 0.4f, y + 0.4f, 19 }, 0, 0, 0, 0, w); box({ std::min(x, x + in), y - 0.2f, 18.2f }, { std::max(x, x + in), y + 0.2f, 18.7f }, 0, 0, 0, 0, w);
+        for (float hx : { x + in, x + in * 0.45f }) { box({ hx - 0.6f, y - 0.5f, 14.9f }, { hx + 0.6f, y + 0.4f, 18.6f }, 0, 0, 0, 0, info(0, CK_LAMP, 0, 2)); for (int q = 0; q < 3; q++) { const float z = 17.95f - q * 1.15f; const V3 l[4] = { { hx - 0.42, y - 0.52, z - 0.42 }, { hx + 0.42, y - 0.52, z - 0.42 }, { hx + 0.42, y - 0.52, z + 0.42 }, { hx - 0.42, y - 0.52, z + 0.42 } }; const float uv[4][4] = { { -1, -1, float(q), c }, { 1, -1, float(q), c }, { 1, 1, float(q), c }, { -1, 1, float(q), c } }; quad(l, { 0, -1, 0 }, uv, info(0, CK_LAMP, 0, 3)); } }
+    }
+    // ---- cars, all going the way Fifth Avenue really goes; and people. They are modelled at the origin and moved while drawing
+    auto car = [&](float lane, float phase, float speed, float across, int id) {
+        const bool cab = rnd() < 0.36f, van = !cab && rnd() < 0.16f; const float w = 3.0f, l = van ? 10.5f : 7.8f + rnd() * 0.8f, h = van ? 8.2f : 2.95f; auto W = [&](int part) { return info(cab ? 60000 : id, CK_MOVER, 0, part); };
+        box({ -w, -l, 0.75 }, { w, l, h }, lane, phase, speed, across, W(0), 0.35f);
+        if (!van) { box({ -w + 0.25, -l * 0.62, h }, { w - 0.25, l * 0.36, 4.75 }, lane, phase, speed, across, W(1), 1.9f); box({ -w + 0.95, -l * 0.62 + 2.0, 4.72 }, { w - 0.95, l * 0.36 - 2.0, 4.85 }, lane, phase, speed, across, W(0)); } else box({ -w + 0.1, l - 3.2, 4.4 }, { w - 0.1, l + 0.04, 7.2 }, lane, phase, speed, across, W(1), 0.02f);
+        for (int s = -1; s <= 1; s += 2) { box({ s * 2.2 - 0.62, l - 0.1, 1.75 }, { s * 2.2 + 0.62, l + 0.06, 2.35 }, lane, phase, speed, across, W(2)); box({ s * 2.25 - 0.55, -l - 0.06, 1.9 }, { s * 2.25 + 0.55, -l + 0.1, 2.5 }, lane, phase, speed, across, W(3)); for (int e = -1; e <= 1; e += 2) box({ s * 2.95 - 0.35, e * l * 0.62 - 1.05, 0 }, { s * 2.95 + 0.35, e * l * 0.62 + 1.05, 2.1 }, lane, phase, speed, across, W(4), 0.45f); }
+        if (cab) box({ -0.9, -1.4, 4.85 }, { 0.9, -0.9, 5.6 }, lane, phase, speed, across, W(5)); };
+    for (int k = 0; k < 190; k++) { const int lane = k % 5; car(-20.5f + lane * 10.2f, -700 + 4600 * (k + 0.75f * rnd()) / 190, lane == 0 || lane == 4 ? 0.f : 13.f + lane * 2.2f, 0, 100 + k); }
+    for (int k = 0; k < 90; k++) car(cross[3 + k % 13] + (k % 2 ? 6.f : -6.f), -1400 + 2800 * rnd(), k % 3 ? 11.f + 3 * rnd() : 0.f, 1, 400 + k);
+    for (int k = 0; k < 900; k++) { const float side = k & 1 ? 1.f : -1.f, s = 0.8f + 0.35f * rnd(); const float lane = side * (33 + 13 * rnd()), ph = -500 + 3000 * rnd(), sp = (rnd() < 0.5f ? 1 : -1) * (2.8f + 2 * rnd()); auto ring = [&](double cx, double z0, double z1, double a0, double b0, double a1, double b1, int part) { for (int q = 0; q < 7; q++) { const double p0 = 6.2831853 * q / 7, p1 = 6.2831853 * (q + 1) / 7, pm = (p0 + p1) / 2; const V3 f[4] = { { cx + a0 * std::cos(p0), b0 * std::sin(p0), z0 }, { cx + a0 * std::cos(p1), b0 * std::sin(p1), z0 }, { cx + a1 * std::cos(p1), b1 * std::sin(p1), z1 }, { cx + a1 * std::cos(p0), b1 * std::sin(p0), z1 } }; flat(f, { std::cos(pm), std::sin(pm), 0 }, lane, ph, sp, 0, info(1000 + k, CK_MOVER, 0, part)); } };
+        const double st = 0.35 * s; ring(-0.27 * s, 0, 2.7 * s, 0.17 * s, 0.24 * s, 0.27 * s, 0.30 * s, 6); ring(0.27 * s, 0, 2.7 * s, 0.17 * s, 0.24 * s, 0.27 * s, 0.30 * s, 6); ring(0, 2.3 * s, 3.4 * s, 0.62 * s, 0.42 * s, 0.56 * s, 0.36 * s, 6); ring(0, 3.4 * s, 4.5 * s, 0.56 * s, 0.36 * s, 0.80 * s, 0.40 * s, 6); ring(0, 4.5 * s, 4.85 * s, 0.80 * s, 0.40 * s, 0.20 * s, 0.20 * s, 6); ring(0, 4.8 * s, 5.2 * s, 0.24 * s, 0.26 * s, 0.33 * s, 0.38 * s, 7); ring(0, 5.2 * s, 5.55 * s, 0.33 * s, 0.38 * s, 0.31 * s, 0.36 * s, 7); ring(0, 5.55 * s, 5.8 * s, 0.31 * s, 0.36 * s, 0.05, 0.05, 7); (void)st; }
+    m.ground.resize(size_t(m.gw) * m.gh); size_t o = 0; for (int k = 0; k < head[7]; k++) { const int n = runs[k] & 0x3FFF; const BYTE v = BYTE((runs[k] >> 14) * 100); for (int c = 0; c < n && o < m.ground.size(); c++) m.ground[o++] = v; }
+    m.done = true;
+}
+
+struct CityConstants { float eye[4], rt[4], up[4], fw[4], eye0[4], rt0[4], up0[4], fw0[4], bend[4], bend0[4], sunU[4], sunV[4], sunW[4], sunO[4], pix[4], more[4], win[8][4], winN[4]; };
+constexpr int kShadeW = 6144, kShadeH = 2560;
+
+// Everything the city needs on the graphics card. Made the first time the Mirror Dimension opens.
+struct CityGpu {
+    template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    std::shared_ptr<CityMesh> mesh; bool ready = false; UINT count = 0; int w = 0, h = 0, now = 0; double last = -1; CityConstants c{};
+    Ptr<ID3D11Buffer> vb, ib, build, cb; Ptr<ID3D11ShaderResourceView> buildV, ground, shade, words, depthV; Ptr<ID3D11DepthStencilView> depth, shadeD; Ptr<ID3D11InputLayout> layout; Ptr<ID3D11VertexShader> vs, vsShade; Ptr<ID3D11PixelShader> ps, light, join;
+    Ptr<ID3D11SamplerState> cmp; Ptr<ID3D11DepthStencilState> ds, dsShade; Ptr<ID3D11RasterizerState> rsShade; Ptr<ID3D11RenderTargetView> g[4], litR, sum[2]; Ptr<ID3D11ShaderResourceView> gv[4], litV, sumV[2];
+    static void Must(HRESULT hr, const char* what) { if (FAILED(hr)) throw std::runtime_error(std::string("city: ") + what); }
+
+    void Begin() { if (!mesh && !ready) { mesh = std::make_shared<CityMesh>(); std::thread(LoadCity, mesh).detach(); } }
+    // Signs over the shops: plain words, drawn with Windows' own fonts
+    static std::vector<BYTE> Words()
+    {
+        static const wchar_t* text[16] = { L"HOTEL", L"BOOKS", L"DELI", L"FLOWERS", L"JAZZ CLUB", L"PIZZA", L"BAKERY", L"PHARMACY", L"THEATRE", L"COFFEE", L"RECORDS", L"DINER", L"TAILOR", L"NOODLES", L"CAMERAS", L"BARBER" }; static const wchar_t* face[4] = { L"Impact", L"Georgia", L"Segoe UI", L"Arial Black" };
+        const int W = 512, H = 1024; BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB }; void* bits = nullptr; HDC dc = CreateCompatibleDC(nullptr); HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0); HGDIOBJ was = SelectObject(dc, bm); SetTextColor(dc, RGB(255, 255, 255)); SetBkMode(dc, TRANSPARENT);
+        for (int k = 0; k < 16; k++) { HFONT f = CreateFontW(-46, 0, 0, 0, FW_BOLD, k % 4 == 1, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face[k % 4]); HGDIOBJ o = SelectObject(dc, f); RECT r{ 4, k * 64, W - 4, k * 64 + 64 }; DrawTextW(dc, text[k], -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX); SelectObject(dc, o); DeleteObject(f); }
+        GdiFlush(); std::vector<BYTE> out(W * H); for (int k = 0; k < W * H; k++) out[k] = static_cast<BYTE*>(bits)[k * 4 + 1]; SelectObject(dc, was); DeleteObject(bm); DeleteDC(dc); return out;
+    }
+    bool Ready(ID3D11Device* dev, ID3D11DeviceContext* ctx, const void* vsCode, size_t vsSize)
+    {
+        if (ready) return true; Begin(); if (!mesh->done || mesh->i.empty()) return false; CityMesh& m = *mesh; count = UINT(m.i.size());
+        auto buffer = [&](const void* p, size_t bytes, UINT bind, Ptr<ID3D11Buffer>& to, UINT misc = 0, UINT stride = 0) { CD3D11_BUFFER_DESC d(UINT(bytes), bind, D3D11_USAGE_IMMUTABLE, 0, misc, stride); D3D11_SUBRESOURCE_DATA s{ p, 0, 0 }; Must(dev->CreateBuffer(&d, &s, &to), "buffer"); };
+        buffer(m.v.data(), m.v.size() * sizeof(CityV), D3D11_BIND_VERTEX_BUFFER, vb); buffer(m.i.data(), m.i.size() * 4, D3D11_BIND_INDEX_BUFFER, ib); buffer(m.b.data(), m.b.size() * sizeof(CityB), D3D11_BIND_SHADER_RESOURCE, build, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof(CityB));
+        Must(dev->CreateShaderResourceView(build.Get(), nullptr, &buildV), "buildings"); CD3D11_BUFFER_DESC cd(sizeof(CityConstants), D3D11_BIND_CONSTANT_BUFFER); Must(dev->CreateBuffer(&cd, nullptr, &cb), "constants");
+        auto picture = [&](const BYTE* p, int w, int h, Ptr<ID3D11ShaderResourceView>& to) { CD3D11_TEXTURE2D_DESC d(DXGI_FORMAT_R8_UNORM, w, h, 1, 0, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, 1, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS); Ptr<ID3D11Texture2D> t; Must(dev->CreateTexture2D(&d, nullptr, &t), "picture"); ctx->UpdateSubresource(t.Get(), 0, nullptr, p, w, 0); Must(dev->CreateShaderResourceView(t.Get(), nullptr, &to), "picture view"); ctx->GenerateMips(to.Get()); };
+        picture(m.ground.data(), m.gw, m.gh, ground); picture(Words().data(), 512, 1024, words);
+        const D3D11_INPUT_ELEMENT_DESC el[] = { { "PLACE", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 }, { "DATA", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 }, { "NORMAL", 0, DXGI_FORMAT_R8G8B8A8_SNORM, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 }, { "INFO", 0, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0 } };
+        Must(dev->CreateInputLayout(el, 4, vsCode, vsSize, &layout), "layout");
+        CD3D11_TEXTURE2D_DESC sd(DXGI_FORMAT_R32_TYPELESS, kShadeW, kShadeH, 1, 1, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE); Ptr<ID3D11Texture2D> st; Must(dev->CreateTexture2D(&sd, nullptr, &st), "shadow map"); CD3D11_DEPTH_STENCIL_VIEW_DESC dv(D3D11_DSV_DIMENSION_TEXTURE2D, DXGI_FORMAT_D32_FLOAT); CD3D11_SHADER_RESOURCE_VIEW_DESC sv(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_FLOAT);
+        Must(dev->CreateDepthStencilView(st.Get(), &dv, &shadeD), "shadow map"); Must(dev->CreateShaderResourceView(st.Get(), &sv, &shade), "shadow map");
+        CD3D11_SAMPLER_DESC cs{ CD3D11_DEFAULT() }; cs.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; cs.ComparisonFunc = D3D11_COMPARISON_GREATER_EQUAL; Must(dev->CreateSamplerState(&cs, &cmp), "sampler");
+        CD3D11_DEPTH_STENCIL_DESC dd{ CD3D11_DEFAULT() }; dd.DepthFunc = D3D11_COMPARISON_GREATER; Must(dev->CreateDepthStencilState(&dd, &ds), "depth");
+        CD3D11_RASTERIZER_DESC rd{ CD3D11_DEFAULT() }; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = FALSE; rd.SlopeScaledDepthBias = -1.5f; Must(dev->CreateRasterizerState(&rd, &rsShade), "rasterizer");
+        mesh.reset(); return ready = true;
+    }
+    void Release() { w = h = 0; last = -1; for (auto& q : g) q.Reset(); for (auto& q : gv) q.Reset(); litR.Reset(); litV.Reset(); depth.Reset(); for (int k = 0; k < 2; k++) { sum[k].Reset(); sumV[k].Reset(); } }
+    void Size(ID3D11Device* dev, int nw, int nh)
+    {
+        if (nw == w && nh == h) return; w = nw; h = nh; last = -1; const DXGI_FORMAT f[7] = { DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+        for (int k = 0; k < 7; k++) { CD3D11_TEXTURE2D_DESC d(f[k], w, h, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE); Ptr<ID3D11Texture2D> t; auto& r = k < 4 ? g[k] : k == 4 ? litR : sum[k - 5]; auto& v = k < 4 ? gv[k] : k == 4 ? litV : sumV[k - 5]; r.Reset(); v.Reset(); Must(dev->CreateTexture2D(&d, nullptr, &t), "picture"); Must(dev->CreateRenderTargetView(t.Get(), nullptr, &r), "picture"); Must(dev->CreateShaderResourceView(t.Get(), nullptr, &v), "picture"); }
+        CD3D11_TEXTURE2D_DESC d(DXGI_FORMAT_D32_FLOAT, w, h, 1, 1, D3D11_BIND_DEPTH_STENCIL); Ptr<ID3D11Texture2D> t; Must(dev->CreateTexture2D(&d, nullptr, &t), "depth"); Must(dev->CreateDepthStencilView(t.Get(), nullptr, &depth), "depth");
+    }
+    // Draws the city as the constants of this moment say.
+    void Draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, const DiveConstants& d, double time, int nw, int nh)
+    {
+        Size(dev, nw, nh); CityConstants n{}; const double cy = std::cos(d.rot[0]), sy = std::sin(d.rot[0]), cp = std::cos(d.rot[1]), sp = std::sin(d.rot[1]), cr = std::cos(d.rot[2]), sr = std::sin(d.rot[2]);
+        const V3 f{ sy * cp, cy * cp, sp }, r0{ cy, -sy, 0 }, u0{ -sy * sp, -cy * sp, cp }, r = Add(Mul(r0, cr), Mul(u0, sr)), u = Add(Mul(u0, cr), Mul(r0, -sr)); auto put = [](float (&o)[4], V3 v, double w) { o[0] = float(v.x); o[1] = float(v.y); o[2] = float(v.z); o[3] = float(w); };
+        put(n.eye, { d.cam[0], d.cam[1], d.cam[2] }, time); put(n.rt, r, d.tan * w / h); put(n.up, u, d.tan); put(n.fw, f, 0); memcpy(n.bend, d.slit, 16);
+        const V3 sw = [] { const double e = 0.165, a = 0.022; return V3{ std::cos(e) * std::cos(a), std::cos(e) * std::sin(a), std::sin(e) }; }(), su{ -sw.y / std::hypot(sw.x, sw.y), sw.x / std::hypot(sw.x, sw.y), 0 }, sv{ sw.y * su.z - sw.z * su.y, sw.z * su.x - sw.x * su.z, sw.x * su.y - sw.y * su.x };
+        // the map looks along the light: wide along the avenue, tall enough for the Empire State Building
+        const double mid = 1700, halfU = 2900, low = -260, high = 1560; put(n.sunU, su, 1 / halfU); put(n.sunV, sv, 2 / (high - low)); put(n.sunW, sw, 1 / 6000.0); n.sunO[0] = float(-(mid * su.y) / halfU); n.sunO[1] = float(-(high + low) / (high - low)); n.sunO[2] = 0.5f;
+        const bool fresh = last < 0 || time <= last || time - last > 0.25; auto halton = [](int i, int b) { float f = 1, r = 0; for (; i; i /= b) { f /= b; r += f * (i % b); } return r; };
+        if (!fresh) { memcpy(n.eye0, c.eye, 64); memcpy(n.bend0, c.bend, 16); } else { memcpy(n.eye0, n.eye, 64); memcpy(n.bend0, n.bend, 16); }
+        now++; n.pix[0] = float(w); n.pix[1] = float(h); n.pix[2] = (halton(now % 16 + 1, 2) - 0.5f) * 2 / w; n.pix[3] = (halton(now % 16 + 1, 3) - 0.5f) * 2 / h; n.more[0] = float(now % 1024); n.more[1] = fresh ? 0.f : 1.f; n.more[2] = 1; memcpy(n.win, d.rects, sizeof n.win); n.winN[0] = d.mir2[3]; c = n; last = time;
+        ctx->UpdateSubresource(cb.Get(), 0, nullptr, &n, 0, 0); ID3D11ShaderResourceView* none[20] = {}; ctx->PSSetShaderResources(0, 8, none); ctx->PSSetShaderResources(16, 4, none);
+        const UINT stride = sizeof(CityV), zero = 0; ctx->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &zero); ctx->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0); ctx->IASetInputLayout(layout.Get()); ctx->VSSetConstantBuffers(5, 1, cb.GetAddressOf()); ctx->PSSetConstantBuffers(5, 1, cb.GetAddressOf()); ctx->VSSetShaderResources(16, 1, buildV.GetAddressOf());
+        Ptr<ID3D11RasterizerState> rs; ctx->RSGetState(&rs); ctx->OMSetBlendState(nullptr, nullptr, ~0u); ctx->OMSetDepthStencilState(ds.Get(), 0);
+        CD3D11_VIEWPORT sv1(0.f, 0.f, float(kShadeW), float(kShadeH)), vp(0.f, 0.f, float(w), float(h)); ctx->RSSetState(rsShade.Get()); ctx->RSSetViewports(1, &sv1); ctx->OMSetRenderTargets(0, nullptr, shadeD.Get()); ctx->ClearDepthStencilView(shadeD.Get(), D3D11_CLEAR_DEPTH, 0, 0); ctx->VSSetShader(vsShade.Get(), nullptr, 0); ctx->PSSetShader(nullptr, nullptr, 0); ctx->DrawIndexed(count, 0, 0);
+        ID3D11RenderTargetView* rt[4] = { g[0].Get(), g[1].Get(), g[2].Get(), g[3].Get() }; const float empty[4] = {}; for (auto* q : rt) ctx->ClearRenderTargetView(q, empty); ctx->ClearDepthStencilView(depth.Get(), D3D11_CLEAR_DEPTH, 0, 0); ctx->OMSetRenderTargets(4, rt, depth.Get()); ctx->RSSetState(rs.Get()); ctx->RSSetViewports(1, &vp); ctx->VSSetShader(vs.Get(), nullptr, 0); ctx->PSSetShader(ps.Get(), nullptr, 0); ctx->DrawIndexed(count, 0, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->OMSetDepthStencilState(nullptr, 0); ctx->IASetInputLayout(nullptr);
+    }
+};
